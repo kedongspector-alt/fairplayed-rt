@@ -981,7 +981,27 @@ static fp_out_entry_t *FPVecPush(fp_out_vec *wv, const char *name) {
 + (void)runEnvironment {
     NSDictionary *env = NSProcessInfo.processInfo.environment;
     NSString *mode = env[@"FPD_AUTORUN"];
-    if (!mode) return;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (!mode) {
+        // Launched from SpringBoard after installing a packed IPA: if a payload is embedded
+        // and nothing has been exported yet, run the export automatically.
+        NSString *root = [self embeddedRoot];
+        BOOL hasPayload = NO;
+        for (NSString *n in [fm contentsOfDirectoryAtPath:root error:nil]) {
+            if ([fm fileExistsAtPath:[[root stringByAppendingPathComponent:n] stringByAppendingPathComponent:@"Info.plist"]]) {
+                hasPayload = YES;
+                break;
+            }
+        }
+        if (!hasPayload) return;
+        NSString *outDir = [DocsDir() stringByAppendingPathComponent:@"Decrypted"];
+        if ([fm contentsOfDirectoryAtPath:outDir error:nil].count > 0) return;
+        [self logEnvironment];
+        FPLog(@"== auto-export: embedded payload found ==");
+        [self embeddedExport];
+        FPLog(@"== auto-export finished ==");
+        return;
+    }
     [self logEnvironment];
     if ([mode isEqualToString:@"installed"] || [mode isEqualToString:@"all"])
         [self probeInstalledAppsMatching:env[@"FPD_FILTER"] export:env[@"FPD_EXPORT"] != nil];
