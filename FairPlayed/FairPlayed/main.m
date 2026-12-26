@@ -5,6 +5,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
+#include <unistd.h>
 #include "fpcore.h"
 #include "zipio.h"
 
@@ -38,6 +39,9 @@ static NSString *WorkDir(void) {
 + (void)runEnvironment;
 + (void)probeInstalledAppsMatching:(NSString *)filter export:(BOOL)export;
 + (NSString *)processIPA:(NSString *)ipaPath;
++ (NSString *)processIPAInContainer:(NSString *)ipaPath;
++ (void)probeBundleWrite;
++ (NSString *)runtimeIngestIPA:(NSString *)ipaPath;
 + (void)processAllDocumentsIPAs;
 + (void)embeddedExperiment;
 + (void)embeddedExport;
@@ -267,7 +271,125 @@ static NSString *WorkDir(void) {
     }
 }
 
+#pragma mark - runtime ingest (one build, any IPA)
+
+// Probe: can a sideloaded app add files to its own installed bundle, and does the
+// sandbox let it touch SC_Info paths there?
++ (void)probeBundleWrite {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *base = [[self embeddedRoot] stringByAppendingPathComponent:@"_probe"];
+    [fm removeItemAtPath:base error:nil];
+    NSError *err = nil;
+    BOOL made = [fm createDirectoryAtPath:[base stringByAppendingPathComponent:@"SC_Info"]
+              withIntermediateDirectories:YES attributes:nil error:&err];
+    FPLog(@"[probe] mkdir in bundle: %d %@", made, err ? err.localizedDescription : @"");
+    NSData *probe = [@"probe" dataUsingEncoding:NSUTF8StringEncoding];
+    err = nil;
+    BOOL plain = [probe writeToFile:[base stringByAppendingPathComponent:@"plain.bin"] options:0 error:&err];
+    FPLog(@"[probe] bundle write plain: %d %@", plain, err ? err.localizedDescription : @"");
+    err = nil;
+    NSString *sinf = [base stringByAppendingPathComponent:@"SC_Info/probe.sinf"];
+    BOOL wrote = [probe writeToFile:sinf options:0 error:&err];
+    FPLog(@"[probe] bundle write SC_Info/probe.sinf: %d %@", wrote, err ? err.localizedDescription : @"");
+    err = nil;
+    NSData *back = wrote ? [NSData dataWithContentsOfFile:sinf options:0 error:&err] : nil;
+    FPLog(@"[probe] bundle read SC_Info/probe.sinf: %d (%lu bytes) %@", back != nil,
+          (unsigned long)back.length, err ? err.localizedDescription : @"");
+    NSString *lnk = [base stringByAppendingPathComponent:@"SC_Info/linked.sinf"];
+    unlink(lnk.fileSystemRepresentation);
+    int lr = wrote ? link(sinf.fileSystemRepresentation, lnk.fileSystemRepresentation) : -1;
+    FPLog(@"[probe] hardlink inside SC_Info: %d (%s)", lr, lr == 0 ? "ok" : strerror(errno));
+    [fm removeItemAtPath:base error:nil];
+}
+
+// Extract the IPA straight into our own installed bundle, replicate the main SINF to
+// the nested locations installd would populate, then decrypt every Mach-O from its
+// in-bundle path. Nothing has to be embedded at build time.
++ (NSString *)runtimeIngestIPA:(NSString *)ipaPath {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    [self probeBundleWrite];
+
+    NSString *name = ipaPath.lastPathComponent.stringByDeletingPathExtension;
+    FPLog(@"=== runtime ingest: %@ (%.1f MB) ===", ipaPath.lastPathComponent,
+          [[fm attributesOfItemAtPath:ipaPath error:nil] fileSize] / 1048576.0);
+
+    NSString *root = [self embeddedRoot];
+    NSString *rt = [root stringByAppendingPathComponent:[@"rt-" stringByAppendingString:[[NSUUID UUID] UUIDString]]];
+    [fm removeItemAtPath:rt error:nil];
+
+    char err[512] = {0};
+    if (zip_extract_all(ipaPath.fileSystemRepresentation, rt.fileSystemRepresentation, err, sizeof err) != 0) {
+        FPLog(@"extract into bundle failed: %s", err);
+        [fm removeItemAtPath:rt error:nil];
+        return nil;
+    }
+
+    NSString *payload = [rt stringByAppendingPathComponent:@"Payload"];
+    NSString *app = nil;
+    for (NSString *f in [fm contentsOfDirectoryAtPath:payload error:nil]) if ([f.pathExtension isEqualToString:@"app"]) app = f;
+    if (!app) { FPLog(@"no Payload/*.app"); [fm removeItemAtPath:rt error:nil]; return nil; }
+    NSString *appDir = [payload stringByAppendingPathComponent:app];
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[appDir stringByAppendingPathComponent:@"Info.plist"]];
+    FPLog(@"app: %@ id=%@ ver=%@", app, info[@"CFBundleIdentifier"], info[@"CFBundleShortVersionString"]);
+
+    // Nested SC_Info dirs ship without their .sinf; installd normally replicates the main one.
+    // link() avoids reading SC_Info content; NSData copy is the fallback if link is denied.
+    NSDictionary *mp = [NSDictionary dictionaryWithContentsOfFile:[appDir stringByAppendingPathComponent:@"SC_Info/Manifest.plist"]];
+    NSString *mainRel = [mp[@"SinfPaths"] firstObject];
+    if (mainRel.length) {
+        NSString *src = [appDir stringByAppendingPathComponent:mainRel];
+        int linked = 0, copied = 0, failed = 0;
+        for (id item in mp[@"SinfReplicationPaths"] ?: @[]) {
+            if (![item isKindOfClass:NSString.class]) continue;
+            NSString *rel = item;
+            if ([rel hasPrefix:@"Watch/"] || [rel containsString:@".."]) continue;
+            NSString *dst = [appDir stringByAppendingPathComponent:rel];
+            if ([fm fileExistsAtPath:dst]) continue;
+            [fm createDirectoryAtPath:dst.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+            unlink(dst.fileSystemRepresentation);
+            if (link(src.fileSystemRepresentation, dst.fileSystemRepresentation) == 0) { linked++; continue; }
+            NSData *d = [NSData dataWithContentsOfFile:src];
+            if (d && [d writeToFile:dst atomically:NO]) { copied++; continue; }
+            failed++;
+            FPLog(@"  SINF replicate failed: %@ (%s)", rel, strerror(errno));
+        }
+        FPLog(@"replicated SINF: %d linked, %d copied, %d failed", linked, copied, failed);
+    }
+
+    NSString *work = [WorkDir() stringByAppendingPathComponent:[@"rt-export-" stringByAppendingString:name]];
+    [fm removeItemAtPath:work error:nil];
+    NSString *appDst = [[work stringByAppendingPathComponent:@"Payload"] stringByAppendingPathComponent:app];
+    NSMutableArray *skipped = [NSMutableArray array];
+    [self copyTree:appDir to:appDst skipped:skipped];
+
+    int dec = 0, plain = 0, fail = 0;
+    NSMutableArray *failed = [NSMutableArray array];
+    for (NSString *rel in [self machOsUnder:appDir]) @autoreleasepool {
+        int r = fp_decrypt_file([appDir stringByAppendingPathComponent:rel].fileSystemRepresentation,
+                                [appDst stringByAppendingPathComponent:rel].fileSystemRepresentation, core_log, NULL);
+        if (r == 0) dec++; else if (r == 1) plain++; else { fail++; [failed addObject:rel]; }
+        FPLog(@"  %@ %@", r == 0 ? @"[DECRYPTED]" : r == 1 ? @"[plain]    " : @"[FAILED]   ", rel);
+    }
+
+    NSString *outDir = [DocsDir() stringByAppendingPathComponent:@"Decrypted"];
+    [fm createDirectoryAtPath:outDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *ipa = [outDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@%@.ipa", name, fail ? @"-PARTIAL" : @"-decrypted"]];
+    [fm removeItemAtPath:ipa error:nil];
+    char zerr[512] = {0};
+    int zr = zip_create_from_dir(work.fileSystemRepresentation, ipa.fileSystemRepresentation, zerr, sizeof zerr);
+    [fm removeItemAtPath:work error:nil];
+    [fm removeItemAtPath:rt error:nil];
+    FPLog(@"=== %@: %d decrypted, %d not encrypted, %d failed%@; %@ ===", name, dec, plain, fail,
+          fail ? [NSString stringWithFormat:@" (%@)", [failed componentsJoinedByString:@", "]] : @"",
+          zr == 0 ? [@"wrote " stringByAppendingString:ipa.lastPathComponent] : [NSString stringWithFormat:@"zip failed: %s", zerr]);
+    return zr == 0 ? ipa : nil;
+}
+
 + (NSString *)processIPA:(NSString *)ipaPath {
+    return [self runtimeIngestIPA:ipaPath];
+}
+
++ (NSString *)processIPAInContainer:(NSString *)ipaPath {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *name = ipaPath.lastPathComponent.stringByDeletingPathExtension;
     FPLog(@"=== IPA: %@ (%.1f MB) ===", ipaPath.lastPathComponent,

@@ -1,0 +1,45 @@
+name: build-unsigned
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "FairPlayed/**"
+      - ".github/workflows/build-unsigned.yml"
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build unsigned FairPlayed.app
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project FairPlayed/FairPlayed.xcodeproj \
+            -target FairPlayed \
+            -configuration Release \
+            -sdk iphoneos \
+            CONFIGURATION_BUILD_DIR="$PWD/dist/Build" \
+            SYMROOT="$PWD/dist/Build" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="$PWD/dist/Build/FairPlayed.app"
+          ls -la "$APP"
+          ls -la "$APP/EmbeddedPayload" || echo "no EmbeddedPayload (payload folder was empty?)"
+          rm -rf dist/ipa && mkdir -p dist/ipa/Payload
+          cp -R "$APP" dist/ipa/Payload/
+          (cd dist/ipa && zip -qry ../FairPlayed-unsigned.ipa Payload)
+          ls -la dist/FairPlayed-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FairPlayed-unsigned
+          path: dist/FairPlayed-unsigned.ipa
