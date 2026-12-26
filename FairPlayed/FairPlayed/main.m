@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <unistd.h>
+#include <zlib.h>
 #include "fpcore.h"
 #include "zipio.h"
 
@@ -42,6 +43,7 @@ static NSString *WorkDir(void) {
 + (NSString *)processIPAInContainer:(NSString *)ipaPath;
 + (void)probeBundleWrite;
 + (NSString *)runtimeIngestIPA:(NSString *)ipaPath;
++ (NSString *)packIPA:(NSString *)ipaPath;
 + (void)processAllDocumentsIPAs;
 + (void)embeddedExperiment;
 + (void)embeddedExport;
@@ -385,8 +387,407 @@ static NSString *WorkDir(void) {
     return zr == 0 ? ipa : nil;
 }
 
+#pragma mark - on-phone packer: self bundle + embedded payload -> Documents/FairPlayed-<Name>.ipa
+
+typedef struct {
+    char name[1024];
+    uint16_t method, dtime, ddate;
+    uint32_t crc, ext;
+    uint64_t csize, usize, loff;
+} fp_src_entry_t;
+
+typedef struct {
+    char name[1024];
+    uint16_t method, dtime, ddate;
+    uint32_t crc, ext;
+    uint64_t csize, usize, off;
+} fp_out_entry_t;
+
+typedef struct {
+    fp_out_entry_t *v;
+    size_t n, cap;
+} fp_out_vec;
+
+static uint16_t fpz_rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+static uint32_t fpz_rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+static uint64_t fpz_rd64(const uint8_t *p) { return (uint64_t)fpz_rd32(p) | (uint64_t)fpz_rd32(p + 4) << 32; }
+static void fpz_put16(NSMutableData *d, uint16_t v) { uint8_t b[2] = {(uint8_t)v, (uint8_t)(v >> 8)}; [d appendBytes:b length:2]; }
+static void fpz_put32(NSMutableData *d, uint32_t v) {
+    uint8_t b[4] = {(uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)};
+    [d appendBytes:b length:4];
+}
+
+static NSData *FPReadAt(NSFileHandle *h, uint64_t off, size_t len) {
+    @try { [h seekToFileOffset:off]; return [h readDataOfLength:len]; } @catch (NSException *e) { return nil; }
+}
+
+static NSData *FPInflateRaw(NSData *in, NSUInteger expected) {
+    if (!in.length || !expected) return nil;
+    NSMutableData *out = [NSMutableData dataWithLength:expected];
+    if (!out) return nil;
+    z_stream zs;
+    memset(&zs, 0, sizeof zs);
+    if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) return nil;
+    zs.next_in = (Bytef *)in.bytes;
+    zs.avail_in = (uInt)in.length;
+    zs.next_out = out.mutableBytes;
+    zs.avail_out = (uInt)out.length;
+    int zr = inflate(&zs, Z_FINISH);
+    size_t total = (size_t)zs.total_out;
+    inflateEnd(&zs);
+    if (zr != Z_STREAM_END) return nil;
+    out.length = total;
+    return out;
+}
+
+static int FPReadCentralDirectory(NSFileHandle *fh, uint64_t fileSize, fp_src_entry_t **out, size_t *outCount) {
+    size_t tail = fileSize < (65557 + 22) ? (size_t)fileSize : (65557 + 22);
+    NSData *tb = FPReadAt(fh, fileSize - tail, tail);
+    if (tb.length != tail) return -1;
+    const uint8_t *t = tb.bytes;
+    long eo = -1;
+    for (long i = (long)tail - 22; i >= 0; i--) if (fpz_rd32(t + i) == 0x06054b50) { eo = i; break; }
+    if (eo < 0) return -1;
+    uint64_t entries = fpz_rd16(t + eo + 10), cdSize = fpz_rd32(t + eo + 12), cdOff = fpz_rd32(t + eo + 16);
+    uint64_t eocdAbs = fileSize - tail + (uint64_t)eo;
+    if (eocdAbs >= 20) {
+        NSData *loc = FPReadAt(fh, eocdAbs - 20, 20);
+        if (loc.length == 20 && fpz_rd32(loc.bytes) == 0x07064b50) {
+            NSData *z = FPReadAt(fh, fpz_rd64((const uint8_t *)loc.bytes + 8), 56);
+            if (z.length == 56 && fpz_rd32(z.bytes) == 0x06064b50) {
+                entries = fpz_rd64((const uint8_t *)z.bytes + 32);
+                cdSize = fpz_rd64((const uint8_t *)z.bytes + 40);
+                cdOff = fpz_rd64((const uint8_t *)z.bytes + 48);
+            }
+        }
+    }
+    if (!entries || cdSize > (512ull << 20) || cdOff + cdSize > fileSize) return -1;
+    NSData *cdD = FPReadAt(fh, cdOff, (size_t)cdSize);
+    if (cdD.length != cdSize) return -1;
+    const uint8_t *cd = cdD.bytes;
+
+    fp_src_entry_t *arr = calloc((size_t)entries, sizeof *arr);
+    if (!arr) return -1;
+    size_t n = 0;
+    uint64_t p = 0;
+    for (uint64_t i = 0; i < entries; i++) {
+        if (p + 46 > cdSize || fpz_rd32(cd + p) != 0x02014b50) break;
+        const uint8_t *e = cd + p;
+        uint16_t method = fpz_rd16(e + 10), dtime = fpz_rd16(e + 12), ddate = fpz_rd16(e + 14);
+        uint32_t crc = fpz_rd32(e + 16);
+        uint64_t csize = fpz_rd32(e + 20), usize = fpz_rd32(e + 24);
+        uint16_t nlen = fpz_rd16(e + 28), xlen = fpz_rd16(e + 30), clen = fpz_rd16(e + 32);
+        uint32_t ext = fpz_rd32(e + 38);
+        uint64_t loff = fpz_rd32(e + 42);
+        if (p + 46 + nlen + xlen + clen > cdSize) break;
+        const uint8_t *x = e + 46 + nlen, *xe = x + xlen;
+        while (x + 4 <= xe) {
+            uint16_t id = fpz_rd16(x), sz = fpz_rd16(x + 2);
+            if (x + 4 + sz > xe) break;
+            if (id == 0x0001) {
+                const uint8_t *q = x + 4, *qe = q + sz;
+                if (usize == 0xFFFFFFFF && q + 8 <= qe) { usize = fpz_rd64(q); q += 8; }
+                if (csize == 0xFFFFFFFF && q + 8 <= qe) { csize = fpz_rd64(q); q += 8; }
+                if (loff == 0xFFFFFFFF && q + 8 <= qe) { loff = fpz_rd64(q); q += 8; }
+            }
+            x += 4 + sz;
+        }
+        size_t nl = nlen < sizeof arr[n].name - 1 ? nlen : sizeof arr[n].name - 1;
+        memcpy(arr[n].name, e + 46, nl);
+        arr[n].name[nl] = 0;
+        arr[n].method = method; arr[n].dtime = dtime; arr[n].ddate = ddate;
+        arr[n].crc = crc; arr[n].ext = ext;
+        arr[n].csize = csize; arr[n].usize = usize; arr[n].loff = loff;
+        n++;
+        p += 46 + nlen + xlen + clen;
+    }
+    *out = arr;
+    *outCount = n;
+    return 0;
+}
+
+static BOOL FPZipDataOffset(NSFileHandle *fh, const fp_src_entry_t *e, uint64_t *dataOff) {
+    NSData *lh = FPReadAt(fh, e->loff, 30);
+    if (lh.length != 30 || fpz_rd32(lh.bytes) != 0x04034b50) return NO;
+    const uint8_t *l = lh.bytes;
+    *dataOff = e->loff + 30 + fpz_rd16(l + 26) + fpz_rd16(l + 28);
+    return YES;
+}
+
+static NSData *FPZipEntryData(NSFileHandle *fh, const fp_src_entry_t *ents, size_t nents, const char *want) {
+    for (size_t i = 0; i < nents; i++) {
+        if (strcmp(ents[i].name, want) != 0) continue;
+        uint64_t dataOff = 0;
+        if (!FPZipDataOffset(fh, &ents[i], &dataOff)) return nil;
+        NSData *raw = FPReadAt(fh, dataOff, (size_t)ents[i].csize);
+        if (!raw || raw.length != (NSUInteger)ents[i].csize) return nil;
+        if (ents[i].method == 0) return [raw subdataWithRange:NSMakeRange(0, (NSUInteger)ents[i].usize)];
+        if (ents[i].method == 8) return FPInflateRaw(raw, (NSUInteger)ents[i].usize);
+        return nil;
+    }
+    return nil;
+}
+
+static uint64_t FPWriteLocal(NSFileHandle *out, const char *name, uint16_t method, uint16_t dtime,
+                             uint16_t ddate, uint32_t crc, uint64_t csize, uint64_t usize) {
+    uint64_t off = [out offsetInFile];
+    NSMutableData *h = [NSMutableData data];
+    fpz_put32(h, 0x04034b50); fpz_put16(h, 20); fpz_put16(h, 0x0800); fpz_put16(h, method);
+    fpz_put16(h, dtime); fpz_put16(h, ddate);
+    fpz_put32(h, crc); fpz_put32(h, (uint32_t)csize); fpz_put32(h, (uint32_t)usize);
+    fpz_put16(h, (uint16_t)strlen(name)); fpz_put16(h, 0);
+    [h appendBytes:name length:strlen(name)];
+    [out writeData:h];
+    return off;
+}
+
+static BOOL FPCopyRange(NSFileHandle *src, uint64_t off, uint64_t len, NSFileHandle *dst) {
+    @try {
+        [src seekToFileOffset:off];
+        uint64_t left = len;
+        while (left) {
+            uint64_t n = left > (4u << 20) ? (4u << 20) : left;
+            NSData *d = [src readDataOfLength:(NSUInteger)n];
+            if (d.length != (NSUInteger)n) return NO;
+            [dst writeData:d];
+            left -= n;
+        }
+    } @catch (NSException *e) { return NO; }
+    return YES;
+}
+
+static fp_out_entry_t *FPVecPush(fp_out_vec *wv, const char *name) {
+    if (wv->n == wv->cap) {
+        wv->cap = wv->cap ? wv->cap * 2 : 64;
+        wv->v = realloc(wv->v, wv->cap * sizeof *wv->v);
+    }
+    fp_out_entry_t *w = &wv->v[wv->n++];
+    memset(w, 0, sizeof *w);
+    snprintf(w->name, sizeof w->name, "%s", name);
+    return w;
+}
+
++ (NSString *)packIPA:(NSString *)targetIpaPath {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    FPLog(@"=== pack: %@ ===", targetIpaPath.lastPathComponent);
+
+    NSFileHandle *src = [NSFileHandle fileHandleForReadingAtPath:targetIpaPath];
+    if (!src) { FPLog(@"cannot open %@", targetIpaPath); return nil; }
+    uint64_t fsz = [src seekToEndOfFile];
+
+    fp_src_entry_t *ents = NULL;
+    size_t nents = 0;
+    if (FPReadCentralDirectory(src, fsz, &ents, &nents) != 0) {
+        FPLog(@"bad zip central directory");
+        [src closeFile];
+        return nil;
+    }
+
+    NSString *appDirName = nil, *manifestName = nil;
+    for (size_t i = 0; i < nents; i++) {
+        if (strncmp(ents[i].name, "Payload/", 8) != 0) continue;
+        NSString *nm = [NSString stringWithUTF8String:ents[i].name];
+        NSString *rest = [nm substringFromIndex:8];
+        NSRange slash = [rest rangeOfString:@"/"];
+        if (slash.location == NSNotFound) continue;
+        NSString *first = [rest substringToIndex:slash.location];
+        if (![first.pathExtension isEqualToString:@"app"]) continue;
+        appDirName = first;
+        NSString *r2 = [rest substringFromIndex:slash.location + 1];
+        if ([r2 isEqualToString:@"SC_Info/Manifest.plist"]) manifestName = nm;
+        if (appDirName && manifestName) break;
+    }
+    if (!appDirName) {
+        FPLog(@"no Payload/*.app in zip");
+        free(ents); [src closeFile];
+        return nil;
+    }
+    NSString *appName = appDirName.stringByDeletingPathExtension;
+    FPLog(@"target: %@ (%@)", appDirName, appName);
+
+    NSDictionary *manifest = nil;
+    if (manifestName) {
+        NSData *md = FPZipEntryData(src, ents, nents, manifestName.UTF8String);
+        if (md.length) {
+            id pl = [NSPropertyListSerialization propertyListWithData:md options:0 format:NULL error:nil];
+            if ([pl isKindOfClass:NSDictionary.class]) manifest = pl;
+        }
+    }
+    NSString *sinfRel = nil;
+    NSArray *replPaths = @[];
+    if (manifest) {
+        id sp = manifest[@"SinfPaths"];
+        if ([sp isKindOfClass:NSArray.class]) {
+            id s0 = [sp firstObject];
+            if ([s0 isKindOfClass:NSString.class]) sinfRel = s0;
+        }
+        id rp = manifest[@"SinfReplicationPaths"];
+        if ([rp isKindOfClass:NSArray.class]) replPaths = rp;
+    }
+    NSString *exeName = appName;
+    NSString *bundleID = @"?";
+    {
+        char ipath[1024];
+        snprintf(ipath, sizeof ipath, "Payload/%s/Info.plist", appDirName.UTF8String);
+        NSData *ip = FPZipEntryData(src, ents, nents, ipath);
+        if (ip.length) {
+            id pl = [NSPropertyListSerialization propertyListWithData:ip options:0 format:NULL error:nil];
+            if ([pl isKindOfClass:NSDictionary.class]) {
+                if ([pl[@"CFBundleExecutable"] isKindOfClass:NSString.class]) exeName = pl[@"CFBundleExecutable"];
+                if ([pl[@"CFBundleIdentifier"] isKindOfClass:NSString.class]) bundleID = pl[@"CFBundleIdentifier"];
+            }
+        }
+        if (!sinfRel.length) sinfRel = [NSString stringWithFormat:@"SC_Info/%@.sinf", exeName];
+        FPLog(@"bundle id=%@ exe=%@ sinf=%@ repl=%lu", bundleID, exeName, sinfRel, (unsigned long)replPaths.count);
+    }
+
+    NSString *outIpa = [DocsDir() stringByAppendingPathComponent:[NSString stringWithFormat:@"FairPlayed-%@.ipa", appName]];
+    [fm removeItemAtPath:outIpa error:nil];
+    if (![fm createFileAtPath:outIpa contents:nil attributes:nil]) {
+        FPLog(@"cannot create %@", outIpa);
+        free(ents); [src closeFile];
+        return nil;
+    }
+    NSFileHandle *out = [NSFileHandle fileHandleForWritingAtPath:outIpa];
+    if (!out) {
+        FPLog(@"cannot write %@", outIpa);
+        free(ents); [src closeFile];
+        return nil;
+    }
+
+    fp_out_vec wv = {0};
+    BOOL ok = YES;
+
+    // 1. helper app files (stored, tiny) except _CodeSignature / EmbeddedPayload / SC_Info
+    {
+        NSString *helperRoot = NSBundle.mainBundle.bundlePath;
+        NSDirectoryEnumerator *en = [fm enumeratorAtPath:helperRoot];
+        for (NSString *rel in en) {
+            if ([rel isEqualToString:@"_CodeSignature"] || [rel hasPrefix:@"_CodeSignature/"] ||
+                [rel isEqualToString:@"EmbeddedPayload"] || [rel hasPrefix:@"EmbeddedPayload/"] ||
+                [rel isEqualToString:@"SC_Info"] || [rel hasPrefix:@"SC_Info/"]) continue;
+            NSDictionary *a = en.fileAttributes;
+            if (![a.fileType isEqualToString:NSFileTypeRegular]) continue;
+            NSData *d = [NSData dataWithContentsOfFile:[helperRoot stringByAppendingPathComponent:rel]];
+            if (!d) { FPLog(@"skip unreadable helper file %@", rel); continue; }
+            char nm[1024];
+            snprintf(nm, sizeof nm, "Payload/FairPlayed.app/%s", rel.UTF8String);
+            uint32_t crc = (uint32_t)crc32(crc32(0, Z_NULL, 0), d.bytes, (uInt)d.length);
+            uint16_t ddate = (uint16_t)((1 << 5) | 1);
+            uint64_t off = FPWriteLocal(out, nm, 0, 0, ddate, crc, d.length, d.length);
+            [out writeData:d];
+            fp_out_entry_t *w = FPVecPush(&wv, nm);
+            w->method = 0; w->crc = crc; w->csize = w->usize = d.length; w->off = off;
+            w->ddate = ddate;
+            w->ext = (uint32_t)([a[NSFilePosixPermissions] unsignedShortValue] << 16);
+        }
+    }
+
+    // 2. payload entries: raw copy from the target IPA (compressed streams copied as-is)
+    const char *srcPrefix = [NSString stringWithFormat:@"Payload/%@/", appDirName].UTF8String;
+    size_t srcPrefixLen = strlen(srcPrefix);
+    const fp_src_entry_t *sinfEnt = NULL;
+    uint64_t sinfDataOff = 0;
+    for (size_t i = 0; i < nents && ok; i++) {
+        const char *cn = ents[i].name;
+        size_t nl = strlen(cn);
+        if (nl == 0 || cn[nl - 1] == '/') continue;
+        if (strncmp(cn, "__MACOSX/", 9) == 0) continue;
+        if (strncmp(cn, srcPrefix, srcPrefixLen) != 0) continue;
+        const char *rest = cn + srcPrefixLen;
+        if (strncmp(rest, "Watch/", 6) == 0) continue;
+        if (ents[i].csize > 0xFFFFFFFEull || ents[i].usize > 0xFFFFFFFEull) {
+            FPLog(@"entry too large for compact zip: %s", cn);
+            ok = NO;
+            break;
+        }
+        uint64_t dataOff = 0;
+        if (!FPZipDataOffset(src, &ents[i], &dataOff)) { FPLog(@"bad local header: %s", cn); ok = NO; break; }
+        char on[1024];
+        snprintf(on, sizeof on, "Payload/FairPlayed.app/EmbeddedPayload/%s/%s", appName.UTF8String, rest);
+        uint64_t off = FPWriteLocal(out, on, ents[i].method, ents[i].dtime, ents[i].ddate,
+                                    ents[i].crc, ents[i].csize, ents[i].usize);
+        if (!FPCopyRange(src, dataOff, ents[i].csize, out)) { FPLog(@"copy failed: %s", cn); ok = NO; break; }
+        fp_out_entry_t *w = FPVecPush(&wv, on);
+        w->method = ents[i].method; w->dtime = ents[i].dtime; w->ddate = ents[i].ddate;
+        w->crc = ents[i].crc; w->ext = ents[i].ext;
+        w->csize = ents[i].csize; w->usize = ents[i].usize; w->off = off;
+        if (strcmp(rest, sinfRel.UTF8String) == 0) { sinfEnt = &ents[i]; sinfDataOff = dataOff; }
+    }
+
+    // 3. replicate the main SINF into the nested locations installd normally populates
+    int replAdded = 0;
+    if (ok && sinfEnt) {
+        for (NSString *rp in replPaths) {
+            if (![rp isKindOfClass:NSString.class]) continue;
+            if (!rp.length || [rp hasPrefix:@"/"] || [rp hasPrefix:@"Watch/"] || [rp containsString:@".."]) continue;
+            char on[1024];
+            snprintf(on, sizeof on, "Payload/FairPlayed.app/EmbeddedPayload/%s/%s", appName.UTF8String, rp.UTF8String);
+            BOOL exists = NO;
+            for (size_t k = 0; k < wv.n; k++) if (strcmp(wv.v[k].name, on) == 0) { exists = YES; break; }
+            if (exists) continue;
+            uint64_t off = FPWriteLocal(out, on, sinfEnt->method, sinfEnt->dtime, sinfEnt->ddate,
+                                        sinfEnt->crc, sinfEnt->csize, sinfEnt->usize);
+            if (!FPCopyRange(src, sinfDataOff, sinfEnt->csize, out)) { FPLog(@"replicate copy failed: %@", rp); ok = NO; break; }
+            fp_out_entry_t *w = FPVecPush(&wv, on);
+            w->method = sinfEnt->method; w->dtime = sinfEnt->dtime; w->ddate = sinfEnt->ddate;
+            w->crc = sinfEnt->crc; w->ext = sinfEnt->ext;
+            w->csize = sinfEnt->csize; w->usize = sinfEnt->usize; w->off = off;
+            replAdded++;
+        }
+    } else if (ok) {
+        FPLog(@"warning: main SINF entry not found in zip (%@)", sinfRel);
+    }
+
+    // 4. central directory + EOCD
+    if (ok) {
+        uint64_t cdStart = [out offsetInFile];
+        for (size_t i = 0; i < wv.n; i++) {
+            fp_out_entry_t *e = &wv.v[i];
+            NSMutableData *h = [NSMutableData data];
+            fpz_put32(h, 0x02014b50); fpz_put16(h, (3 << 8) | 45); fpz_put16(h, 20);
+            fpz_put16(h, 0x0800); fpz_put16(h, e->method);
+            fpz_put16(h, e->dtime); fpz_put16(h, e->ddate);
+            fpz_put32(h, e->crc); fpz_put32(h, (uint32_t)e->csize); fpz_put32(h, (uint32_t)e->usize);
+            size_t nl = strlen(e->name);
+            fpz_put16(h, (uint16_t)nl); fpz_put16(h, 0); fpz_put16(h, 0); fpz_put16(h, 0); fpz_put16(h, 0);
+            fpz_put32(h, e->ext); fpz_put32(h, (uint32_t)e->off);
+            [h appendBytes:e->name length:nl];
+            [out writeData:h];
+        }
+        uint64_t cdEnd = [out offsetInFile], cdSz = cdEnd - cdStart;
+        if (wv.n >= 0xFFFF || cdStart >= 0xFFFFFFFFull || cdSz >= 0xFFFFFFFFull) {
+            FPLog(@"archive too large for compact output (%lu entries)", (unsigned long)wv.n);
+            ok = NO;
+        } else {
+            NSMutableData *h = [NSMutableData data];
+            fpz_put32(h, 0x06054b50); fpz_put16(h, 0); fpz_put16(h, 0);
+            fpz_put16(h, (uint16_t)wv.n); fpz_put16(h, (uint16_t)wv.n);
+            fpz_put32(h, (uint32_t)cdSz); fpz_put32(h, (uint32_t)cdStart); fpz_put16(h, 0);
+            [out writeData:h];
+        }
+    }
+    [out closeFile];
+    [src closeFile];
+    free(ents);
+
+    if (!ok) {
+        [fm removeItemAtPath:outIpa error:nil];
+        FPLog(@"pack failed");
+        free(wv.v);
+        return nil;
+    }
+    uint64_t outSize = [[fm attributesOfItemAtPath:outIpa error:nil] fileSize];
+    FPLog(@"=== packed %@: %.1f MB, %lu entries, %d SINF replicated ===",
+          outIpa.lastPathComponent, outSize / 1048576.0, (unsigned long)wv.n, replAdded);
+    free(wv.v);
+    return outIpa;
+}
+
 + (NSString *)processIPA:(NSString *)ipaPath {
-    return [self runtimeIngestIPA:ipaPath];
+    return [self packIPA:ipaPath];
 }
 
 + (NSString *)processIPAInContainer:(NSString *)ipaPath {
